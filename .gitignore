@@ -8,6 +8,22 @@
 # Raw research notes identify real people; only anonymized findings are published.
 docs/discovery/raw/
 
+# Global meta: generated data, rebuilt by fetch_cards.py, build_dataset.py
+# and quick-win/build_quick_win.py, so it isn't committed.
+analytics/global-meta/data/cards.csv
+analytics/global-meta/data/cards_lorcast.json
+analytics/global-meta/data/tableau/
+analytics/global-meta/quick-win/*.csv
+
+# Global meta decklists and the events list (winners) name real players
+# from public recaps; keep them local.
+analytics/global-meta/data/raw/decklists/
+analytics/global-meta/data/reference/events.csv
+
+# Tableau workbooks and the temporary files Tableau makes while one is open
+*.twbx
+*.twbr
+
 # Python
 __pycache__/
 *.pyc
