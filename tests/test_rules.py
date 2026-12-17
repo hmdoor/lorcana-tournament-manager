@@ -336,5 +336,137 @@ class TopCutTests(unittest.TestCase):
                 R.start_top_cut(t, size)
 
 
+class PairingEditTests(unittest.TestCase):
+    """LTM-70: manual pairing edits."""
+
+    def paired(self, n: int, rounds_played: int, seed: int = 2) -> Tournament:
+        """n players, `rounds_played` finished rounds, and the next round paired with no results yet."""
+        t = run_swiss(n, rounds_played, seed=seed, draws=False)
+        return R.pair_next_swiss_round(t, random.Random(seed))
+
+    def test_swap_between_two_matches(self):
+        t = self.paired(8, 0)
+        m1, m2 = t.rounds[0].matches[:2]
+        new = R.swap_players(t, m1.p1, m2.p2)
+        self.assertEqual((new.rounds[0].matches[0].p1, new.rounds[0].matches[1].p2), (m2.p2, m1.p1))
+        self.assertEqual(t.rounds[0].matches[0].p1, m1.p1)  # the original is never changed
+
+    def test_swap_with_the_bye(self):
+        t = self.paired(5, 0)
+        bye = next(m for m in t.rounds[0].matches if m.is_bye)
+        other = t.rounds[0].matches[0]
+        new = R.swap_players(t, bye.p1, other.p1)
+        new_bye = next(m for m in new.rounds[0].matches if m.is_bye)
+        self.assertEqual((new_bye.p1, new_bye.result), (other.p1, Result(2, 0, 0)))
+        self.assertIn(bye.p1, (new.rounds[0].matches[0].p1, new.rounds[0].matches[0].p2))
+
+    def test_rematch_warns_and_is_allowed_after_confirming(self):
+        t = self.paired(8, 1)
+        a, c = t.rounds[1].matches[0].p1, t.rounds[1].matches[0].p2
+        b = next(m.p2 if m.p1 == a else m.p1 for m in t.rounds[0].matches if a in (m.p1, m.p2))
+        with self.assertRaises(R.RematchWarning) as caught:
+            R.swap_players(t, c, b)  # b would sit opposite a, who b played in round 1
+        self.assertIn("already played in round 1", str(caught.exception))
+        new = R.swap_players(t, c, b, allow_rematch=True)
+        self.assertIn({a, b}, [{m.p1, m.p2} for m in new.rounds[1].matches])
+
+    def test_repeat_bye_is_blocked(self):
+        t = self.paired(5, 1)
+        round_1_bye = byes(t)[0]
+        round_2_bye = next(m for m in t.rounds[1].matches if m.is_bye).p1
+        with self.assertRaises(TournamentError) as caught:
+            R.swap_players(t, round_2_bye, round_1_bye)
+        self.assertIn("already had a bye in round 1", str(caught.exception))
+
+    def test_swap_blocked_after_a_result(self):
+        t = self.paired(8, 0)
+        m1, m2 = t.rounds[0].matches[:2]
+        t = R.report_result(t, m1.id, 2, 0)
+        with self.assertRaises(TournamentError):
+            R.swap_players(t, m1.p1, m2.p1)
+
+    def test_swap_and_repair_blocked_in_top_cut(self):
+        t = R.start_top_cut(run_swiss(8, 3, seed=1), 4)
+        m1, m2 = t.rounds[-1].matches
+        with self.assertRaises(TournamentError):
+            R.swap_players(t, m1.p1, m2.p1)
+        with self.assertRaises(TournamentError):
+            R.repair_round(t)
+
+    def test_repair_round(self):
+        t = self.paired(8, 1)
+        new = R.repair_round(t, random.Random(99))
+        self.assertEqual(len(new.rounds), 2)
+        seated = sorted(pid for m in new.rounds[1].matches for pid in (m.p1, m.p2) if pid)
+        self.assertEqual(seated, sorted(p.id for p in t.players))
+        t = R.report_result(t, t.rounds[1].matches[0].id, 2, 0)
+        with self.assertRaises(TournamentError):
+            R.repair_round(t)
+
+    def test_repair_includes_late_player_without_a_loss_for_this_round(self):
+        t = R.add_player(self.paired(8, 1), "Late Larry", player_id="late")
+        new = R.repair_round(t, random.Random(3))
+        self.assertIn("late", {pid for m in new.rounds[1].matches for pid in (m.p1, m.p2)})
+        late = next(s for s in R.compute_standings(new) if s.player_id == "late")
+        self.assertEqual(late.losses, 1)  # round 1 only
+
+    def test_late_player_plays_the_bye_player(self):
+        t = self.paired(5, 0)
+        bye_player = byes(t)[0]
+        t = R.add_player(t, "Late Larry", player_id="late")
+        new = R.add_late_player_to_round(t, "late")
+        match = next(m for m in new.rounds[0].matches if "late" in (m.p1, m.p2))
+        self.assertEqual({match.p1, match.p2}, {bye_player, "late"})
+        self.assertEqual((match.result, match.table), (None, 3))
+        self.assertEqual(byes(new), [])
+        late = next(s for s in R.compute_standings(new) if s.player_id == "late")
+        self.assertEqual(late.losses, 0)
+
+    def test_late_player_gets_the_bye_when_there_is_none(self):
+        t = R.add_player(self.paired(4, 0), "Late Larry", player_id="late")
+        new = R.add_late_player_to_round(t, "late")
+        self.assertEqual(byes(new), ["late"])
+        with self.assertRaises(TournamentError):
+            R.add_late_player_to_round(new, "late")  # already in the round
+
+
+class TableNumberTests(unittest.TestCase):
+    """LTM-70: changing table numbers."""
+
+    def setUp(self):
+        self.t = R.pair_next_swiss_round(tournament_with(9), random.Random(1))
+
+    def tables(self, t: Tournament) -> dict:
+        return {m.id: m.table for m in t.rounds[-1].matches}
+
+    def test_move_to_a_free_table(self):
+        match_id = self.t.rounds[0].matches[0].id
+        self.assertEqual(self.tables(R.set_table_number(self.t, match_id, 10))[match_id], 10)
+
+    def test_occupied_table_swaps(self):
+        m1, m2 = self.t.rounds[0].matches[:2]
+        new = self.tables(R.set_table_number(self.t, m1.id, m2.table))
+        self.assertEqual((new[m1.id], new[m2.id]), (m2.table, m1.table))
+
+    def test_bye_has_no_table(self):
+        with self.assertRaises(TournamentError):
+            R.set_table_number(self.t, "r1-bye", 3)
+
+    def test_only_the_current_round(self):
+        t = R.pair_next_swiss_round(play_round(self.t, random.Random(1)), random.Random(1))
+        with self.assertRaises(TournamentError):
+            R.set_table_number(t, t.rounds[0].matches[0].id, 7)
+
+    def test_bad_numbers(self):
+        for bad in (0, -1, 2.5, "3", True):
+            with self.assertRaises(TournamentError, msg=bad):
+                R.set_table_number(self.t, self.t.rounds[0].matches[0].id, bad)
+
+    def test_works_in_top_cut(self):
+        t = R.start_top_cut(run_swiss(8, 3, seed=1), 4)
+        match_id = t.rounds[-1].matches[0].id
+        self.assertEqual(self.tables(R.set_table_number(t, match_id, 7))[match_id], 7)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -559,6 +559,165 @@ def _find_pairings(ids: list[str], played: set[frozenset[str]] | None) -> list[t
 
 
 # ---------------------------------------------------------------------------
+# Manual pairing edits (LTM-70)
+# ---------------------------------------------------------------------------
+
+
+class RematchWarning(TournamentError):
+    """A swap would pair two players who already played. The organizer can confirm
+    and call swap_players again with allow_rematch=True."""
+
+
+def swap_players(t: Tournament, player_a: str, player_b: str, allow_rematch: bool = False) -> Tournament:
+    """Swaps two players' seats in the current Swiss round. The bye counts as a seat."""
+    rnd = _current_swiss_round(t)
+    if player_a == player_b:
+        raise TournamentError("Choose two different players.")
+    match_a, seat_a = _seat_of(t, rnd, player_a)
+    match_b, seat_b = _seat_of(t, rnd, player_b)
+    if match_a is match_b:
+        raise TournamentError(f"{_name(t, player_a)} and {_name(t, player_b)} are already playing each other.")
+    for m in (match_a, match_b):
+        if m.result is not None and not m.is_bye:
+            raise TournamentError(f"Table {m.table} already has a result. Clear it before swapping.")
+
+    new = copy.deepcopy(t)
+    new_round = new.rounds[-1]
+    new_a = next(m for m in new_round.matches if m.id == match_a.id)
+    new_b = next(m for m in new_round.matches if m.id == match_b.id)
+    setattr(new_a, seat_a, player_b)  # player B sits where A was ...
+    setattr(new_b, seat_b, player_a)  # ... and A sits where B was
+
+    rematches = []
+    for m in (new_a, new_b):
+        if m.is_bye:
+            earlier = _earlier_bye_round(new, m.p1, before=new_round.number)
+            if earlier:
+                raise TournamentError(f"{_name(new, m.p1)} already had a bye in round {earlier}.")
+        else:
+            earlier = _earlier_meeting_round(new, m.p1, m.p2, before=new_round.number)
+            if earlier:
+                rematches.append(f"{_name(new, m.p1)} and {_name(new, m.p2)} already played in round {earlier}.")
+    if rematches and not allow_rematch:
+        raise RematchWarning(" ".join(rematches))
+    return new
+
+
+def repair_round(t: Tournament, rng: random.Random | None = None, now: str | None = None) -> Tournament:
+    """Discards the current Swiss round's pairings and pairs it again, before any results are in."""
+    rnd = _current_swiss_round(t)
+    if any(m.result is not None for m in rnd.matches if not m.is_bye):
+        raise TournamentError("Results have been entered this round. Clear them before re-pairing.")
+    base = copy.deepcopy(t)
+    base.rounds.pop()
+    # Players who registered after this round was first paired get paired now, so no loss for it.
+    for p in base.players:
+        if p.joined_round > rnd.number:
+            p.joined_round = rnd.number
+    return pair_next_swiss_round(base, rng, now)
+
+
+def add_late_player_to_round(t: Tournament, player_id: str, now: str | None = None) -> Tournament:
+    """Puts a player who registered after pairing into the current round.
+
+    They play whoever has the bye; if nobody has the bye, they get it.
+    """
+    rnd = _current_swiss_round(t)
+    player = _find_player(t, player_id)
+    if player.dropped:
+        raise TournamentError(f"{player.name} has dropped. Undo the drop first.")
+    if any(player_id in (m.p1, m.p2) for m in rnd.matches):
+        raise TournamentError(f"{player.name} is already in round {rnd.number}.")
+
+    new = copy.deepcopy(t)
+    new_round = new.rounds[-1]
+    late = _find_player(new, player_id)
+    late.joined_round = min(late.joined_round, new_round.number)  # no automatic loss for this round
+    bye = next((m for m in new_round.matches if m.is_bye), None)
+    if bye:
+        table = max((m.table for m in new_round.matches if m.table), default=0) + 1
+        bye.id = _unique_match_id(new_round, f"r{new_round.number}-t{table}")
+        bye.table, bye.p2, bye.result, bye.reported_at = table, player_id, None, None
+    else:
+        earlier = _earlier_bye_round(new, player_id, before=new_round.number)
+        if earlier:
+            raise TournamentError(f"{late.name} already had a bye in round {earlier}.")
+        new_round.matches.append(
+            Match(id=_unique_match_id(new_round, f"r{new_round.number}-bye"), table=None, p1=player_id, p2=None,
+                  result=Result(2, 0, 0), reported_at=_timestamp(now))
+        )
+    new_round.matches.sort(key=lambda m: (m.table is None, m.table or 0))  # byes last
+    return new
+
+
+def set_table_number(t: Tournament, match_id: str, table: int) -> Tournament:
+    """Moves a match in the current round to another table.
+
+    If another match already uses that table number, the two matches swap tables.
+    Works in Swiss and top cut rounds.
+    """
+    if not _is_int(table) or table < 1:
+        raise TournamentError("Table number must be a whole number of 1 or more.")
+    new = copy.deepcopy(t)
+    rnd, match = _find_match(new, match_id)
+    if rnd is not new.rounds[-1]:
+        raise TournamentError("Only the current round's tables can be changed.")
+    if match.is_bye:
+        raise TournamentError("A bye doesn't have a table.")
+    for other in rnd.matches:
+        if other.table == table and other is not match:
+            other.table = match.table  # the match already at that table takes this one's old table
+    match.table = table
+    rnd.matches.sort(key=lambda m: (m.table is None, m.table or 0))  # keep table order, byes last
+    return new
+
+
+def _current_swiss_round(t: Tournament) -> Round:
+    if not t.rounds:
+        raise TournamentError("No round has been paired yet.")
+    rnd = t.rounds[-1]
+    if rnd.stage != "swiss":
+        raise TournamentError("Top cut pairings come from the seeding and can't be edited. Table numbers can.")
+    return rnd
+
+
+def _seat_of(t: Tournament, rnd: Round, player_id: str) -> tuple[Match, str]:
+    """The match a player is in this round, and which seat ("p1" or "p2") they're in."""
+    for m in rnd.matches:
+        if m.p1 == player_id:
+            return m, "p1"
+        if m.p2 == player_id:
+            return m, "p2"
+    raise TournamentError(f"{_name(t, player_id)} isn't in round {rnd.number}.")
+
+
+def _earlier_meeting_round(t: Tournament, a: str, b: str, before: int) -> int | None:
+    for rnd in _swiss_rounds(t):
+        if rnd.number < before and any({m.p1, m.p2} == {a, b} for m in rnd.matches):
+            return rnd.number
+    return None
+
+
+def _earlier_bye_round(t: Tournament, player_id: str, before: int) -> int | None:
+    for rnd in _swiss_rounds(t):
+        if rnd.number < before and any(m.is_bye and m.p1 == player_id for m in rnd.matches):
+            return rnd.number
+    return None
+
+
+def _unique_match_id(rnd: Round, wanted: str) -> str:
+    taken = {m.id for m in rnd.matches}
+    candidate, n = wanted, 2
+    while candidate in taken:
+        candidate, n = f"{wanted}-{n}", n + 1
+    return candidate
+
+
+def _name(t: Tournament, player_id: str) -> str:
+    return _find_player(t, player_id).name
+
+
+# ---------------------------------------------------------------------------
 # Top cut (single elimination)
 # ---------------------------------------------------------------------------
 
