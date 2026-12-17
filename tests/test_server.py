@@ -91,6 +91,51 @@ class ServerTests(unittest.TestCase):
         self.call("GET", "/api/tournaments/doesnotexist", expect=404)
         self.call("GET", "/api/tournaments/../../etc", expect=404)
 
+    def test_pairing_edits(self):
+        """LTM-70: swap, rematch warning, table numbers, late player, re-pair and undo through the API."""
+        tid = self.call("POST", "/api/tournaments", {"name": "Edits"}, expect=201)["id"]
+        self.act(tid, "add_players", names="Ana\nBo\nCy\nDee")
+        v = self.act(tid, "pair_next_round")
+        for m in v["tournament"]["rounds"][0]["matches"]:
+            v = self.act(tid, "report_result", match_id=m["id"], p1_wins=2, p2_wins=0)
+        v = self.act(tid, "pair_next_round")
+
+        # Find a swap that recreates a round 1 match: give A's round 2 opponent's seat to A's round 1 opponent.
+        r1, r2 = (r["matches"] for r in v["tournament"]["rounds"])
+        a = r2[0]["p1"]
+        a_now = r2[0]["p2"]
+        a_before = next(m["p2"] if m["p1"] == a else m["p1"] for m in r1 if a in (m["p1"], m["p2"]))
+        before_swap = v["tournament"]
+
+        # Rematch: the server asks for confirmation (409) and changes nothing.
+        err = self.act(tid, "swap_players", expect=409, player_a=a_now, player_b=a_before)
+        self.assertTrue(err["needs_confirmation"])
+        self.assertIn("already played in round 1", err["error"])
+        self.assertEqual(self.call("GET", f"/api/tournaments/{tid}")["tournament"], before_swap)
+
+        # Confirmed: the swap goes through, and Undo puts it back.
+        v = self.act(tid, "swap_players", player_a=a_now, player_b=a_before, allow_rematch=True)
+        self.assertEqual(v["tournament"]["rounds"][1]["matches"][0]["p2"], a_before)  # A now faces their round 1 opponent
+        v = self.act(tid, "undo")
+        self.assertEqual(v["tournament"], before_swap)
+
+        # Table numbers: moving table 2 to table 1 swaps the two matches.
+        second = r2[1]["id"]
+        v = self.act(tid, "set_table_number", match_id=second, table=1)
+        tables = {m["id"]: m["table"] for m in v["tournament"]["rounds"][1]["matches"]}
+        self.assertEqual((tables[second], tables[r2[0]["id"]]), (1, 2))
+        self.assertIn("whole number", self.act(tid, "set_table_number", expect=400, match_id=second, table=0)["error"])
+
+        # Late player: no bye this round, so they get it. Then re-pair the round with them in it.
+        v = self.act(tid, "add_player", name="Eve")
+        eve = next(p["id"] for p in v["tournament"]["players"] if p["name"] == "Eve")
+        v = self.act(tid, "add_to_current_round", player_id=eve)
+        bye = [m for m in v["tournament"]["rounds"][1]["matches"] if m["p2"] is None]
+        self.assertEqual([m["p1"] for m in bye], [eve])
+        v = self.act(tid, "repair_round")
+        seated = {p for m in v["tournament"]["rounds"][1]["matches"] for p in (m["p1"], m["p2"]) if p}
+        self.assertEqual(len(seated), 5)
+
     def test_timer(self):
         tid = self.call("POST", "/api/tournaments", {"name": "Test", "round_minutes": 30}, expect=201)["id"]
         v = self.act(tid, "timer_start")

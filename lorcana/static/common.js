@@ -9,7 +9,11 @@ async function api(path, { method = 'GET', body } = {}) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status}).`);
+  if (!res.ok) {
+    const err = new Error(data.error || `Request failed (${res.status}).`);
+    err.data = data; // the full reply, e.g. { needs_confirmation: true } for a rematch warning
+    throw err;
+  }
   return data;
 }
 

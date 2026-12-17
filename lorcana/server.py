@@ -137,6 +137,17 @@ def tournament_action(t: R.Tournament, action: str, p: dict) -> R.Tournament:
             return R.start_top_cut(t)
         case "advance_top_cut":
             return R.advance_top_cut(t)
+        # Manual pairing edits (LTM-70)
+        case "swap_players":
+            return R.swap_players(
+                t, _str(p, "player_a"), _str(p, "player_b"), allow_rematch=p.get("allow_rematch") is True
+            )
+        case "repair_round":
+            return R.repair_round(t)
+        case "add_to_current_round":
+            return R.add_late_player_to_round(t, _str(p, "player_id"))
+        case "set_table_number":
+            return R.set_table_number(t, _str(p, "match_id"), _int(p, "table"))
         case "update_settings":
             keys = ("name", "store", "event_date", "round_minutes", "swiss_rounds", "top_cut_size")
             return R.update_settings(t, **{k: p[k] for k in keys if k in p})
@@ -224,6 +235,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with self.lock:
                 self._route(method, path)
+        except R.RematchWarning as exc:
+            # Allowed, but the organizer must confirm first. Must come before TournamentError,
+            # because RematchWarning is a kind of TournamentError and Python uses the first match.
+            self._json({"error": str(exc), "needs_confirmation": True}, HTTPStatus.CONFLICT)
         except R.TournamentError as exc:
             self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except BadRequest as exc:

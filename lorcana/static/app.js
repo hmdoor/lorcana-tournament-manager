@@ -19,6 +19,7 @@ let clockSkew = 0; // server clock minus browser clock, in seconds
 let tab = 'players';
 let selectedRound = null; // round number shown on the Pairings tab (null = latest)
 let pairingFilter = '';
+let editingPairings = false; // is the "Edit pairings" panel open? (LTM-70)
 
 // ---------------------------------------------------------------------------
 // Server and routing
@@ -36,6 +37,10 @@ async function act(action, params = {}) {
     renderTournament();
     return true;
   } catch (err) {
+    // A rematch is allowed but needs the organizer's OK: ask, then resend with allow_rematch.
+    if (err.data?.needs_confirmation) {
+      return confirm(`${err.message}\n\nDo it anyway?`) ? act(action, { ...params, allow_rematch: true }) : false;
+    }
     toast(err.message);
     return false;
   }
@@ -48,6 +53,7 @@ async function route() {
       if (!current || current.id !== id) {
         selectedRound = null;
         pairingFilter = '';
+        editingPairings = false;
       }
       setCurrent(await api(`/api/tournaments/${id}`));
       tab = TABS.some(([key]) => key === tabName) ? tabName : current.phase === 'registration' ? 'players' : 'pairings';
@@ -334,6 +340,9 @@ function pairingsTab(v) {
   const round = t.rounds.find((r) => r.number === selectedRound) ?? t.rounds.at(-1);
   const editable = isEditable(t, round);
   const done = round.matches.filter((m) => m.result).length;
+  // Pairings can only be edited in the latest round, and not once the event is over.
+  const canEditPairings = round === t.rounds.at(-1) && v.phase !== 'complete';
+  const editing = canEditPairings && editingPairings;
 
   return `
     <div class="round-picker">${t.rounds
@@ -344,17 +353,75 @@ function pairingsTab(v) {
       <div class="row">
         <input id="match-filter" type="search" placeholder="Find a player…" value="${esc(pairingFilter)}">
         <button class="ghost" data-do="print-pairings" data-round="${round.number}">Print pairings</button>
+        ${canEditPairings ? `<button class="ghost ${editing ? 'active' : ''}" data-do="toggle-edit-pairings">${editing ? 'Done editing' : '✎ Edit pairings'}</button>` : ''}
       </div>
     </div>
+    ${editing ? editPanel(v, round) : ''}
     <p class="muted small">${
       editable
         ? 'Tap the score in games won, left player first. Use “Other” for scores like 1–0 when time is called.'
         : 'This round is locked because later rounds have been paired. Use Undo to go back.'
     }</p>
-    <div class="matches">${round.matches.map((m) => matchCard(m, round, editable)).join('')}</div>`;
+    <div class="matches">${round.matches.map((m) => matchCard(m, round, editable, editing)).join('')}</div>`;
 }
 
-function matchCard(m, round, editable) {
+/** The "Edit pairings" panel for the latest round (LTM-70). Top cut rounds only allow table changes. */
+function editPanel(v, round) {
+  const t = v.tournament;
+  if (round.stage !== 'swiss') {
+    return `<div class="edit-panel"><p class="muted small">Top cut pairings come from the seeding and can’t be changed.
+      You can still change table numbers: type a new number in the table box. If that table is taken, the two matches swap tables.</p></div>`;
+  }
+
+  // Everyone sitting in this round whose match has no result yet (the bye player counts as a seat).
+  const seats = round.matches
+    .filter((m) => !m.p2 || !m.result)
+    .flatMap((m) => [m.p1, m.p2].filter(Boolean).map((id) => ({ id, where: m.p2 ? `Table ${m.table}` : 'Bye' })))
+    .sort((a, b) => playerName(a.id).localeCompare(playerName(b.id)));
+  const options = seats.map((s) => `<option value="${s.id}">${esc(playerName(s.id))} (${s.where})</option>`).join('');
+
+  // Active players who aren't in this round yet, e.g. they registered after it was paired.
+  const seated = new Set(round.matches.flatMap((m) => [m.p1, m.p2]));
+  const late = t.players.filter((p) => !p.dropped && !seated.has(p.id)).sort((a, b) => a.name.localeCompare(b.name));
+  const hasBye = round.matches.some((m) => !m.p2);
+  const hasResults = round.matches.some((m) => m.p2 && m.result);
+
+  return `<div class="edit-panel">
+    <div class="edit-section">
+      <h3>Swap two players</h3>
+      <div class="row">
+        <select id="swap-a" aria-label="First player"><option value="">Choose a player…</option>${options}</select>
+        <span class="muted">⇄</span>
+        <select id="swap-b" aria-label="Second player"><option value="">Choose a player…</option>${options}</select>
+        <button class="primary" data-do="swap-players">Swap</button>
+      </div>
+      <p class="muted small">Pick the bye player to move the bye. Matches with a result aren’t listed; clear the result first.</p>
+    </div>
+    <div class="edit-section">
+      <h3>Late arrivals</h3>
+      ${
+        late.length
+          ? `<ul class="late-list">${late
+              .map((p) => `<li>${esc(p.name)} <button class="link" data-do="add-to-round" data-player="${p.id}">Add to this round</button></li>`)
+              .join('')}</ul>
+             <p class="muted small">${hasBye ? 'They’ll play the player who has the bye.' : 'They’ll get the bye.'}</p>`
+          : '<p class="muted small">Everyone registered is in this round. Add new players on the Players tab first.</p>'
+      }
+    </div>
+    <div class="edit-section">
+      <h3>Re-pair this round</h3>
+      <button class="ghost danger" data-do="repair-round" ${hasResults ? 'disabled' : ''}>Re-pair round ${round.number}</button>
+      <p class="muted small">${
+        hasResults
+          ? 'Results are already in. Clear them first to re-pair.'
+          : 'Throws away these pairings and pairs the round again, including any late arrivals.'
+      }</p>
+    </div>
+    <p class="muted small">To change a table, type a new number in its table box. If that table is taken, the two matches swap tables.</p>
+  </div>`;
+}
+
+function matchCard(m, round, editable, editTables = false) {
   const searchable = esc(`${playerName(m.p1)} ${m.p2 ? playerName(m.p2) : ''}`.toLowerCase());
   if (!m.p2) {
     return `<div class="match done bye" data-names="${searchable}">
@@ -373,7 +440,11 @@ function matchCard(m, round, editable) {
     round.stage === 'swiss' ? `<small>${standingOf(id).match_points} pts</small>` : `<small>Seed ${seedOf(id)}</small>`;
 
   return `<div class="match ${m.result ? 'done' : ''}" data-names="${searchable}">
-    <div class="table-no">Table ${m.table}</div>
+    <div class="table-no">${
+      editTables
+        ? `<label>Table <input type="number" class="table-input" min="1" step="1" value="${m.table}" data-match="${m.id}" aria-label="Table number"></label>`
+        : `Table ${m.table}`
+    }</div>
     <div class="side left ${winner === 'p1' ? 'win' : ''}">${esc(playerName(m.p1))} ${tag(m.p1)}</div>
     <div class="scores">
       ${scores
@@ -540,7 +611,32 @@ app.addEventListener('click', async (e) => {
     case 'start_top_cut':
     case 'advance_top_cut':
       selectedRound = null;
+      editingPairings = false;
       if (await act(d.do)) go('pairings');
+      break;
+    // ----- Manual pairing edits (LTM-70) -----
+    case 'toggle-edit-pairings':
+      editingPairings = !editingPairings;
+      renderTournament();
+      break;
+    case 'swap-players': {
+      const a = document.getElementById('swap-a').value;
+      const b = document.getElementById('swap-b').value;
+      if (!a || !b) {
+        toast('Choose two players to swap.');
+        break;
+      }
+      if (await act('swap_players', { player_a: a, player_b: b })) toast(`Swapped ${playerName(a)} and ${playerName(b)}.`, 'ok');
+      break;
+    }
+    case 'add-to-round': {
+      const name = playerName(d.player);
+      if (await act('add_to_current_round', { player_id: d.player })) toast(`${name} added to this round.`, 'ok');
+      break;
+    }
+    case 'repair-round':
+      if (!confirm('Throw away this round’s pairings and pair it again? Use Undo if you change your mind.')) break;
+      if (await act('repair_round')) toast('Round re-paired.', 'ok');
       break;
     case 'undo':
       selectedRound = null;
@@ -551,6 +647,7 @@ app.addEventListener('click', async (e) => {
       break;
     case 'round':
       selectedRound = Number(d.round);
+      editingPairings = false;
       renderTournament();
       break;
     case 'report':
@@ -663,6 +760,12 @@ app.addEventListener('change', async (e) => {
     const inks = [...app.querySelectorAll(`.ink-select[data-player="${playerId}"]`)].map((s) => s.value).filter(Boolean);
     // If the choice is rejected, redraw so the pickers show what's actually saved.
     if (!(await act('set_player_inks', { player_id: playerId, inks }))) renderTournament();
+    return;
+  }
+  if (e.target.classList.contains('table-input')) {
+    const table = Number(e.target.value);
+    // If the number is rejected (blank, 0, 2.5…), redraw so the box shows the real table again.
+    if (!(await act('set_table_number', { match_id: e.target.dataset.match, table }))) renderTournament();
     return;
   }
   if (e.target.id !== 'import-file') return;
